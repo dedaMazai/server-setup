@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh DIRECT_DOMAINS IPs every 10 minutes
+PartOf=transproxy.service
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

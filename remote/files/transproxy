@@ -1,0 +1,227 @@
+#!/bin/bash
+# Прозрачное проксирование исходящего TCP/UDP через redsocks -> SOCKS5.
+#   transproxy up | down | status | sync-bypass | watch-bypass | refresh-domains
+# Проксируется: процессы хоста + Docker-контейнеры (кроме BYPASS_CONTAINERS).
+# Напрямую: приватные/локальные сети, сам прокси, tailscaled (кроме DNS/DoH),
+#           DHCP (67/68), NTP (123), ответы на входящие соединения.
+set -u
+CONF=/etc/default/transproxy
+[ -r "$CONF" ] && . "$CONF"
+: "${PROXY_IP:?PROXY_IP not set in $CONF}"
+TCP_PORT=${TCP_PORT:-12345}; UDP_PORT=${UDP_PORT:-12346}
+MARK=${MARK:-0x1}; MARK_MASK=${MARK_MASK:-0xff}
+RT_TABLE=${RT_TABLE:-100}; RULE_PRIO=${RULE_PRIO:-100}
+DOCKER_IFACES=${DOCKER_IFACES:-docker0 br-+}
+BYPASS_CONTAINERS=${BYPASS_CONTAINERS:-^amnezia}
+EXTRA_DIRECT_NETS=${EXTRA_DIRECT_NETS:-}
+DIRECT_DOMAINS=${DIRECT_DOMAINS:-}
+# UDP-порты, которые идут напрямую (DHCP обязателен; 123 = NTP)
+DIRECT_UDP_PORTS=${DIRECT_UDP_PORTS:-67,68,123}
+# yes = подсети, подключённые напрямую (подсеть хостинга), идут мимо прокси
+LINK_NETS_DIRECT=${LINK_NETS_DIRECT:-yes}
+# yes = запретить новые исходящие ICMP (ping) в интернет: SOCKS5 их не умеет
+BLOCK_ICMP=${BLOCK_ICMP:-no}
+# Публичные DoH/DoT-резолверы: tailscaled (MagicDNS) ходит к ним по 443/853 —
+# этот трафик тоже в прокси, остальной трафик tailscaled напрямую.
+DOH_IPS=${DOH_IPS:-8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 9.9.9.9 149.112.112.112 9.9.9.10 149.112.112.10 9.9.9.11 149.112.112.11 94.140.14.14 94.140.15.15 208.67.222.222 208.67.220.220}
+
+TS_MARK=0x80000/0xff0000   # SO_MARK сокетов tailscaled
+DIRECT_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
+ 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 $PROXY_IP/32 $EXTRA_DIRECT_NETS"
+TPROXY_ARGS=(-j TPROXY --on-ip 127.0.0.1 --on-port "$UDP_PORT" --tproxy-mark "$MARK/$MARK_MASK")
+
+ipt() { iptables -w "$@"; }
+del_all() { while ipt "$@" 2>/dev/null; do :; done; }   # удалить все копии правила
+
+# tailscale включает net.ipv4.conf.all.src_valid_mark=1, из-за чего rp_filter
+# учитывает TPROXY-метку и дропает UDP из контейнеров как martian.
+# accept_local=1 на docker-бриджах это снимает (только на них).
+bridges_accept_local() {
+  local d
+  for d in /proc/sys/net/ipv4/conf/docker0 /proc/sys/net/ipv4/conf/br-*; do
+    [ -w "$d/accept_local" ] && echo "$1" > "$d/accept_local"
+  done
+  return 0
+}
+
+# Домены из DIRECT_DOMAINS -> их IPv4 в ipset tp_direct_dom (ходят напрямую).
+# Обновляется таймером transproxy-domains.timer. Если ничего не зарезолвилось
+# (например, DNS недоступен), старый список не трогаем.
+refresh_domains() {
+  ipset create tp_direct_dom hash:ip -exist
+  [ -n "$DIRECT_DOMAINS" ] || { ipset flush tp_direct_dom; return 0; }
+  local d ip n=0
+  ipset create tp_direct_dom_new hash:ip -exist
+  ipset flush tp_direct_dom_new
+  for d in $DIRECT_DOMAINS; do
+    for ip in $(getent ahostsv4 "$d" | awk '{print $1}' | sort -u); do
+      ipset add tp_direct_dom_new "$ip" -exist && n=$((n+1))
+    done
+  done
+  if [ "$n" -gt 0 ]; then ipset swap tp_direct_dom_new tp_direct_dom; fi
+  ipset destroy tp_direct_dom_new
+  return 0
+}
+
+sync_bypass() {
+  bridges_accept_local 1
+  ipset create tp_bypass hash:ip -exist
+  command -v docker >/dev/null || return 0
+  local ids name ips ip
+  systemctl is-active -q docker 2>/dev/null || return 0   # при загрузке docker ещё не запущен
+  ids=$(docker ps -q 2>/dev/null) || return 0
+  ipset create tp_bypass_new hash:ip -exist
+  ipset flush tp_bypass_new
+  if [ -n "$ids" ]; then
+    while read -r name ips; do
+      name=${name#/}
+      [[ $name =~ $BYPASS_CONTAINERS ]] || continue
+      for ip in $ips; do ipset add tp_bypass_new "$ip" -exist; done
+    done < <(docker inspect -f '{{.Name}}{{range .NetworkSettings.Networks}} {{.IPAddress}}{{end}}' $ids 2>/dev/null)
+  fi
+  ipset swap tp_bypass_new tp_bypass
+  ipset destroy tp_bypass_new
+}
+
+watch_bypass() {
+  sync_bypass
+  docker events --filter type=container --filter event=start --filter event=die \
+    --format '{{.Actor.Attributes.name}}' | while read -r _; do sync_bypass; done
+}
+
+down() {
+  del_all -t nat -D OUTPUT -p tcp -j TP_OUT
+  del_all -t mangle -D OUTPUT -p udp -j TP_OUT_UDP
+  del_all -t mangle -D PREROUTING -i lo -p udp -m mark --mark "$MARK/$MARK_MASK" "${TPROXY_ARGS[@]}"
+  for i in $DOCKER_IFACES; do
+    del_all -t nat -D PREROUTING -i "$i" -p tcp -j TP_DOCKER
+    del_all -t mangle -D PREROUTING -i "$i" -p udp -j TP_DOCKER_UDP
+    del_all -D INPUT -i "$i" -p tcp --dport "$TCP_PORT" -j ACCEPT
+    del_all -D INPUT -i "$i" -p udp -m mark --mark "$MARK/$MARK_MASK" -j ACCEPT
+  done
+  del_all -D OUTPUT -p icmp -m conntrack --ctstate NEW -j TP_ICMP
+  del_all -D FORWARD -p icmp -m conntrack --ctstate NEW -j TP_ICMP
+  del_all -D DOCKER-USER -p icmp -m conntrack --ctstate NEW -j TP_ICMP
+  ipt -F TP_ICMP 2>/dev/null || true
+  ipt -X TP_ICMP 2>/dev/null || true
+  local t c
+  for t in nat:TP_OUT nat:TP_DOCKER mangle:TP_OUT_UDP mangle:TP_DOCKER_UDP; do
+    c=${t#*:}; t=${t%%:*}
+    ipt -t "$t" -F "$c" 2>/dev/null || true
+    ipt -t "$t" -X "$c" 2>/dev/null || true
+  done
+  while ip rule del fwmark "$MARK/$MARK_MASK" table "$RT_TABLE" 2>/dev/null; do :; done
+  ip route flush table "$RT_TABLE" 2>/dev/null || true
+  ipset destroy tp_direct 2>/dev/null || true
+  ipset destroy tp_doh 2>/dev/null || true
+  ipset destroy tp_direct_dom 2>/dev/null || true
+  bridges_accept_local 0
+  return 0
+}
+
+up() {
+  down
+  set -e
+  modprobe -a xt_TPROXY nf_tproxy_ipv4 xt_owner xt_set 2>/dev/null || true
+
+  ipset create tp_direct hash:net -exist
+  ipset flush tp_direct
+  local link_nets=""
+  [ "$LINK_NETS_DIRECT" = yes ] && link_nets=$(ip -4 route show scope link | awk '$1 ~ /\//{print $1}')
+  for n in $DIRECT_NETS $link_nets; do
+    ipset add tp_direct "$n" -exist
+  done
+  ipset create tp_doh hash:ip -exist
+  ipset flush tp_doh
+  for n in $DOH_IPS; do ipset add tp_doh "$n" -exist; done
+  refresh_domains
+  sync_bypass
+
+  # --- TCP с хоста -> REDIRECT в redsocks
+  ipt -t nat -N TP_OUT
+  ipt -t nat -A TP_OUT -m owner --uid-owner redsocks -j RETURN
+  ipt -t nat -A TP_OUT -m addrtype --dst-type LOCAL -j RETURN
+  ipt -t nat -A TP_OUT -m set --match-set tp_direct dst -j RETURN
+  ipt -t nat -A TP_OUT -m set --match-set tp_direct_dom dst -j RETURN
+  ipt -t nat -A TP_OUT -p tcp --dport 53 -j REDIRECT --to-ports "$TCP_PORT"
+  ipt -t nat -A TP_OUT -p tcp -m multiport --dports 443,853 -m set --match-set tp_doh dst -j REDIRECT --to-ports "$TCP_PORT"
+  ipt -t nat -A TP_OUT -m mark --mark "$TS_MARK" -j RETURN
+  ipt -t nat -A TP_OUT -p tcp -j REDIRECT --to-ports "$TCP_PORT"
+  ipt -t nat -I OUTPUT 1 -p tcp -j TP_OUT
+
+  # --- TCP из Docker -> REDIRECT в redsocks
+  ipt -t nat -N TP_DOCKER
+  ipt -t nat -A TP_DOCKER -m set --match-set tp_bypass src -j RETURN
+  ipt -t nat -A TP_DOCKER -m addrtype --dst-type LOCAL -j RETURN
+  ipt -t nat -A TP_DOCKER -m set --match-set tp_direct dst -j RETURN
+  ipt -t nat -A TP_DOCKER -m set --match-set tp_direct_dom dst -j RETURN
+  ipt -t nat -A TP_DOCKER -p tcp -j REDIRECT --to-ports "$TCP_PORT"
+
+  # --- UDP с хоста -> mark -> policy routing на lo -> TPROXY в redudp
+  ip route replace local 0.0.0.0/0 dev lo table "$RT_TABLE"
+  ip rule add fwmark "$MARK/$MARK_MASK" table "$RT_TABLE" priority "$RULE_PRIO"
+  ipt -t mangle -N TP_OUT_UDP
+  ipt -t mangle -A TP_OUT_UDP -m conntrack --ctdir REPLY -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -m owner --uid-owner redsocks -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -m addrtype --dst-type LOCAL -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -m set --match-set tp_direct dst -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -m set --match-set tp_direct_dom dst -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -p udp -m multiport --dports "$DIRECT_UDP_PORTS" -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -p udp --dport 53 -j MARK --set-xmark "$MARK/$MARK_MASK"
+  ipt -t mangle -A TP_OUT_UDP -p udp --dport 53 -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -m mark --mark "$TS_MARK" -j RETURN
+  ipt -t mangle -A TP_OUT_UDP -j MARK --set-xmark "$MARK/$MARK_MASK"
+  ipt -t mangle -I OUTPUT 1 -p udp -j TP_OUT_UDP
+  ipt -t mangle -I PREROUTING 1 -i lo -p udp -m mark --mark "$MARK/$MARK_MASK" "${TPROXY_ARGS[@]}"
+
+  # --- UDP из Docker -> TPROXY в redudp
+  ipt -t mangle -N TP_DOCKER_UDP
+  ipt -t mangle -A TP_DOCKER_UDP -m set --match-set tp_bypass src -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -m conntrack --ctdir REPLY -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -m addrtype --dst-type LOCAL -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -m set --match-set tp_direct dst -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -m set --match-set tp_direct_dom dst -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -p udp -m multiport --dports "$DIRECT_UDP_PORTS" -j RETURN
+  ipt -t mangle -A TP_DOCKER_UDP -p udp "${TPROXY_ARGS[@]}"
+
+  for i in $DOCKER_IFACES; do
+    ipt -t nat -I PREROUTING 1 -i "$i" -p tcp -j TP_DOCKER
+    ipt -t mangle -I PREROUTING 1 -i "$i" -p udp -j TP_DOCKER_UDP
+    # ufw по умолчанию режет входящее с docker-бриджей — пропускаем к redsocks
+    ipt -I INPUT 1 -i "$i" -p tcp --dport "$TCP_PORT" -j ACCEPT
+    ipt -I INPUT 1 -i "$i" -p udp -m mark --mark "$MARK/$MARK_MASK" -j ACCEPT
+  done
+
+  # --- ICMP (ping/traceroute -I) в интернет: через SOCKS5 нельзя, поэтому запрещаем
+  if [ "$BLOCK_ICMP" = yes ]; then
+    ipt -N TP_ICMP
+    ipt -A TP_ICMP -m addrtype --dst-type LOCAL -j RETURN
+    ipt -A TP_ICMP -m set --match-set tp_direct dst -j RETURN
+    ipt -A TP_ICMP -j REJECT --reject-with icmp-admin-prohibited
+    ipt -I OUTPUT 1 -p icmp -m conntrack --ctstate NEW -j TP_ICMP
+    # контейнеры и VPN: правило в DOCKER-USER — Docker создаёт/сохраняет эту цепочку и
+    # прыгает в неё первой даже после своего перезапуска (FORWARD он переставляет)
+    ipt -N DOCKER-USER 2>/dev/null || true
+    ipt -I DOCKER-USER 1 -p icmp -m conntrack --ctstate NEW -j TP_ICMP
+  fi
+}
+
+status() {
+  echo "== ip rule / table $RT_TABLE"; ip rule | grep -w "lookup $RT_TABLE"; ip route show table "$RT_TABLE" 2>/dev/null
+  echo "== nat";    ipt -t nat -S | grep -E 'TP_'
+  echo "== mangle"; ipt -t mangle -S | grep -E 'TP_'
+  echo "== ICMP"; ipt -S | grep TP_ICMP
+  echo "== filter INPUT"; ipt -S INPUT | grep -E "dport $TCP_PORT|mark $MARK"
+  echo "== bypass (VPN-контейнеры напрямую)"; ipset list tp_bypass 2>/dev/null | sed -n '/Members/,$p'
+  echo "== домены напрямую: $DIRECT_DOMAINS"; ipset list tp_direct_dom 2>/dev/null | sed -n '/Members/,$p'
+}
+
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  status) status ;;
+  sync-bypass) sync_bypass ;;
+  watch-bypass) watch_bypass ;;
+  refresh-domains) refresh_domains ;;
+  *) echo "usage: $0 up|down|status|sync-bypass|watch-bypass|refresh-domains" >&2; exit 2 ;;
+esac

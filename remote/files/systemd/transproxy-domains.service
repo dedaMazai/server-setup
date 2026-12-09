@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh IPs of DIRECT_DOMAINS for transparent proxy bypass
+After=transproxy.service
+Requisite=transproxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/transproxy refresh-domains

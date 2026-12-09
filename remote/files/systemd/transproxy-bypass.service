@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep VPN containers (BYPASS_CONTAINERS) out of the transparent proxy
+After=docker.service transproxy.service
+Requires=docker.service
+PartOf=transproxy.service
+
+[Service]
+ExecStart=/usr/local/sbin/transproxy watch-bypass
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=transproxy.service

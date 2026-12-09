@@ -1,0 +1,19 @@
+[Unit]
+Description=Transparent proxy (iptables -> redsocks -> SOCKS5) for all outbound traffic
+# Правила ставятся ДО сети, Docker и синхронизации времени: иначе после загрузки
+# контейнеры и chrony несколько секунд ходят напрямую. redsocks может подняться
+# позже: до этого исходящие соединения просто отклоняются (не утекают).
+DefaultDependencies=no
+Wants=network-pre.target redsocks.service
+After=local-fs.target systemd-sysctl.service systemd-modules-load.service ufw.service
+Before=network-pre.target network.target network-online.target docker.service containerd.service chrony.service systemd-timesyncd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/transproxy up
+ExecStop=/usr/local/sbin/transproxy down
+
+[Install]
+WantedBy=multi-user.target
